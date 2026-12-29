@@ -1,7 +1,7 @@
 [workspace]
 authors = ["Joseph Hanrahan <jhanrahan@bnl.gov>"]
 channels = ["conda-forge"]
-name = "timepix-monitor"
+name = "tpx3monitor"
 platforms = ["linux-64"]
 version = "0.1.0"
 
