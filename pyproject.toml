@@ -14,17 +14,14 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dynamic = ["version"]
 dependencies = [
-  "numpy",
-  "pandas",
-  "numba",
-  "tqdm",
-  "pyarrow",
-  "tables",
-  "pydantic",
+  "caproto[standard]",
 ]
 
 [project.urls]
 Homepage = "https://github.com/josephhanrahan/tpx3monitor"
+
+[project.scripts]
+ioc = "tpx3monitor.tpx3monitor:main"
 
 [dependency-groups]
 test = [
