@@ -3,7 +3,6 @@ import ctypes
 import os
 import struct
 import threading
-import queue
 from pathlib import Path
 
 from caproto import ChannelData, ChannelType
