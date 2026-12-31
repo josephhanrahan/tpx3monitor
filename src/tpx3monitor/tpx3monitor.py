@@ -1,5 +1,6 @@
 import asyncio
 import ctypes
+from dataclasses import dataclass
 import os
 import struct
 from pathlib import Path
@@ -8,65 +9,107 @@ import caproto.server
 from caproto import ChannelData, ChannelType
 from caproto.server import PVGroup, pvproperty
 
+INOTIFY_BUFFER_LEN = 65536
 INOTIFY_CREATE = 0x100
 INOTIFY_CLOSE_WRITE = 0x8
 INOTIFY_QUEUE_OVERFLOW = 0x4000
 INOTIFY_EVENT_STRUCT = struct.Struct("iIII")
 
 
-class CreateWatcher:
-    def __init__(self, directory, raw_file_count_inc):
+class DirectoryWatcher:
+    def __init__(self, directory):
+        self.directory = directory
         libc = ctypes.CDLL(None, use_errno=True)
         self.fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
-        if libc.inotify_add_watch(self.fd, os.fsencode(directory), INOTIFY_CREATE) < 0:
+        if libc.inotify_add_watch(self.fd, os.fsencode(directory), INOTIFY_CREATE | INOTIFY_CLOSE_WRITE) < 0:
             os.close(self.fd)
 
-        self.raw_file_count_inc = raw_file_count_inc
-        self.loop = asyncio.get_running_loop()
+        self.has_open_files = False
 
-    def start(self):
-        self.loop.add_reader(self.fd, self._on_readable)
+    async def watch(self):
+        loop = asyncio.get_running_loop()
+        ready = asyncio.Event()
 
-    def close(self):
-        self.loop.remove_reader(self.fd)
-        os.close(self.fd)
+        while True:
+            try:
+                data = os.read(self.fd, INOTIFY_BUFFER_LEN)
+            except BlockingIOError:
+                ready.clear()
+                loop.add_reader(self.fd, ready.set)
 
-    def _on_readable(self):
-        try:
-            data = os.read(self.fd, 65536)
-        except BlockingIOError:
-            return
+                try:
+                    await ready.wait()
+                finally:
+                    loop.remove_reader(self.fd)
 
-        offset = 0
+                continue
 
-        while offset < len(data):
-            _, mask, _, length = INOTIFY_EVENT_STRUCT.unpack_from(data, offset)
-            offset += INOTIFY_EVENT_STRUCT.size
-            name = os.fsdecode(data[offset : offset + length].rstrip(b"\0"))
-            offset += length
-            if mask & INOTIFY_QUEUE_OVERFLOW:
-                self.overflow = True
-            if mask & INOTIFY_CREATE:
-                asyncio.create_task(self.raw_file_count_inc())
-                print(f"{name} detected")
+            offset = 0
+            while offset < len(data):
+                _, mask, _, length = INOTIFY_EVENT_STRUCT.unpack_from(data, offset)
+                offset += INOTIFY_EVENT_STRUCT.size
+                filepath = os.fsdecode(data[offset : offset + length].rstrip(b"\0"))
+                offset += length
+                if mask & INOTIFY_QUEUE_OVERFLOW:
+                    self.overflow = True
 
+                yield mask, filepath
 
-class TimepixMonitor(PVGroup):
+@dataclass
+class WatcherSession:
+
+    watcher: DirectoryWatcher
+    task: asyncio.Task
+
+class Tpx3Monitor(PVGroup):
     def __init__(self, *args, **kwargs):
-        self.file_queue = asyncio.Queue()
-        self.consumer_task = asyncio.create_task(
-            self.process_file_events()
-        )
-        self._file_monitor = None
+        self.watchers: dict[Path, WatcherSession] = {}
+        self.monitoring = False
+        self.current_directory: Path | None = None
+
         super().__init__(*args, **kwargs)
 
-    async def process_file_events(self):
-        while True:
-            filepath = await self.file_queue.get()
-            await self.raw_file_count.write(
-                self.raw_file_count.value + 1
+    async def enable_monitoring(self):
+        watch_directory = Path(self.watch_directory.value)
+
+        if watch_directory not in self.watchers:
+            watcher = DirectoryWatcher(watch_directory)
+            task = asyncio.create_task(
+                self.process_file_events(watcher),
+                name=f"watch:{watch_directory}"
             )
-            print(f"Detected {filepath}")
+            self.watchers[watch_directory] = WatcherSession(watcher=watcher, task=task)
+        
+        self.current_directory = watch_directory
+        await self.raw_file_count.write(0)
+        self.monitoring = True
+        await self.cleanup_watchers()
+
+    async def disable_monitoring(self):
+        self.monitoring = False
+        await self.cleanup_watchers()
+
+    async def cleanup_watchers(self):
+        for directory, watcher_session in list(self.watchers.items()):
+            if directory == self.current_directory or watcher_session.watcher.has_open_files:
+                continue
+
+            print(f"deleting {watcher_session.task.get_name()}")
+            watcher_session.task.cancel()
+            del self.watchers[directory]
+
+    async def process_file_events(self, watcher):
+        async for mask, filepath in watcher.watch():
+            if mask & INOTIFY_CREATE:
+                if not self.monitoring:
+                    continue
+    
+                print(f"{filepath} created")
+                if watcher.directory == self.current_directory:
+                    await self.raw_file_count.write(self.raw_file_count.value + 1)
+
+            if mask & INOTIFY_CLOSE_WRITE:
+                print(f"{filepath} closed")
 
     watch_directory = pvproperty(
         name="WatchDirectory",
@@ -89,9 +132,6 @@ class TimepixMonitor(PVGroup):
         name="RawFileCount", value=0, read_only=True, doc="Number of raw .tpx3 files written to disk"
     )
 
-    async def raw_file_count_inc(self):
-        await self.raw_file_count.write(self.raw_file_count.value + 1)
-
     monitor = pvproperty(
         name="Monitor",
         record="bo",
@@ -106,13 +146,12 @@ class TimepixMonitor(PVGroup):
             return value
 
         if value == "on":
-            await self.raw_file_count.write(0)
-            self._file_monitor = CreateWatcher(self.watch_directory.value, self.raw_file_count_inc)
-            self._file_monitor.start()
+            # toggle existing watcher, or if DNE create a new one
+            await self.enable_monitoring()
             print(f"starting monitor thread at {self.watch_directory.value}")
-        elif value == "off" and self._file_monitor is not None:
-            self._file_monitor.close()
-            self._file_monitor = None
+        elif value == "off":
+            # toggle off watcher
+            await self.disable_monitoring()
 
         return value
 
@@ -123,7 +162,7 @@ def main():
         desc="",
     )
 
-    ioc = TimepixMonitor(**ioc_options)
+    ioc = Tpx3Monitor(**ioc_options)
     caproto.server.run(ioc.pvdb, **run_options)
 
 
