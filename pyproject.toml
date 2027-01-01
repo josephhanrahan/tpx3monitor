@@ -21,7 +21,7 @@ dependencies = [
 Homepage = "https://github.com/josephhanrahan/tpx3monitor"
 
 [project.scripts]
-ioc = "tpx3monitor.tpx3monitor:main"
+ioc = "tpx3monitor.__main__:main"
 
 [dependency-groups]
 test = [
